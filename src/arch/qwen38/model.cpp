@@ -249,14 +249,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);
-  if (fab.host_staged()) {  // XEN_PLE_RESIDENT=1 loads the table into host RAM; otherwise rows read through page cache
-    if (fab.host_tuning().ple_overlap)
-      std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s with XEN_HOST_PLE_OVERLAP=1: overlapping PLE read with early layers (spin_backoff=%u)\n",
-                   util::p2p_mode_name(fab.p2p_mode()), fab.spin_backoff());
-    else
-      std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s: publishing PLE rows before step submit (no GPU PCIe spin-polling on them)\n",
-                   util::p2p_mode_name(fab.p2p_mode()));
-  }
+  if (fab.host_tuning().ple_overlap)  // XEN_PLE_RESIDENT=1 loads the table into host RAM; otherwise rows read through page cache
+    std::fprintf(stderr, "qwen38: XEN_HOST_PLE_OVERLAP=1: overlapping the PLE read with early layers (a late read re-runs the step, "
+                         "then overlap is off; spin_backoff=%u)\n", fab.spin_backoff());
+  else
+    std::fprintf(stderr, "qwen38: publishing PLE rows before step submit (no GPU spin on them; XEN_HOST_PLE_OVERLAP=1 overlaps instead)\n");
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(buf_rows_) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
@@ -2069,11 +2066,16 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // tree core (replay).
   const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
-  // Host-staged transport default: read & publish PLE rows BEFORE submitting the step so ple_wait_rows succeeds on its
-  // first uncached load with zero GPU PCIe spin-polling. With XEN_HOST_PLE_OVERLAP=1 (or in peer mode), overlap the
-  // read after step submit while GPUs run embed + layer 0 (ple_wait_rows polls host RAM with XEN_SPIN_BACKOFF).
-  // The RAM-resident table and the warm-up (!learn_: a graph's first recording / finalisation happens inside run_graph) read first too.
-  const bool ple_before_submit = (fab_.host_staged() && !fab_.host_tuning().ple_overlap) || ple_tab_->resident() || !learn_;
+  // Read & publish the step's PLE rows BEFORE submitting it, so ple_wait_rows finds them on its first load and the GPU
+  // never spins on host I/O. Reading after the submit (overlap: the cards run embed + layer 0 meanwhile) used to be the
+  // default on one card and in peer mode, but its GPU wait is bounded (~350 ms of GT cycles) while one gather of a 4k
+  // prefill chunk is 65,536 random 132-byte reads (116 ms worst case measured on our NVMe, 308 ms reported in issue #5 while another prefill was
+  // reading: issue #5, jgillich). Overrunning the bound makes the card set its error word. Pre-publishing costs the
+  // gather in the step's latency (about 1.5 % of decode on one B70) and nothing else; overlap is the explicit opt-in XEN_HOST_PLE_OVERLAP=1 for a
+  // host whose table is in the page cache. A resident table and the warm-up (!learn_: a graph's first recording /
+  // finalisation happens inside run_graph) read first in every case. If an opted-in overlap step still runs late, it is
+  // re-run with the rows published first and the overlap stays off (see the error check below): never fatal.
+  const bool ple_before_submit = ple_tab_->resident() || !learn_ || !fab_.host_tuning().ple_overlap || ple_overlap_off_;
   auto read_ple = [&]() -> std::exception_ptr {
     const auto tp0 = std::chrono::steady_clock::now();
     std::exception_ptr err;
@@ -2117,8 +2119,18 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   }
   head_->wait();
   for (int c = 0; c < nc_; ++c)
-    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
-      throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u) {
+      // A card gave up waiting for the rows (the overlapped read ran longer than its bound, e.g. a busy or slow drive):
+      // the step's outputs used stale rows, but nothing of it is committed (the sequences' state advances below and at
+      // commit), so run it again with the rows published first, and keep them first from here on.
+      if (ple_before_submit)  // (rows were out before the submit: not a late read; a real fault)
+        throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+      std::fprintf(stderr, "qwen38: card %d's wait for the step's PLE rows timed out (read %.0f ms): re-running the step with the rows "
+                           "published first; PLE overlap is off from here\n", c, t_.ple_read);
+      ple_overlap_off_ = true;
+      verify_batch(segs);
+      return;
+    }
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
   t_.prep = std::chrono::duration<double, std::milli>(t1 - t0).count();
   t_.ple_before = ple_before_submit;

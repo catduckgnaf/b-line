@@ -1066,6 +1066,7 @@ class Model {
   int graphs_eager_ = 0;  // steps run eagerly after a recording failed twice
   // The step's PLE rows are read while it runs (kernels::ple_wait_rows): pinned words [0] the step's number (before the
   // submission), [16] the number published after the rows, [32 + 16 c] card c's timeout flag
+  bool ple_overlap_off_ = false;  // a late overlapped PLE read re-ran a step: rows are published before submit from then on
   uint32_t *ple_words_ = nullptr;
   uint32_t ple_seq_ = 0;
   uint64_t ple_wait_cycles_[kMaxCards] = {};  // calibrated ~1 s GT cycles per card (strictly < xe 5 s job_timeout_ms)
