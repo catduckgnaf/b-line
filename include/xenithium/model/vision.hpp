@@ -116,4 +116,20 @@ struct Mrope {
   void compose(const uint16_t *table, int rot, const int64_t thw[3], uint16_t *out) const;
 };
 
+// Image-row admission (arch::VisionStore::add). An add() error starts with kOwnRowsErr when the request's own images
+// need more rows than the server has: a client error (HTTP 400), unlike the 503 "held by running requests" case.
+inline constexpr const char *kOwnRowsErr = "this request's own images need more image rows than the server has";
+// What add() does when no image is evictable: own_rows = rows held by this request's own leases, tokens = the new
+// image, another = some other request holds a row. OwnTooBig = 400 at once (waiting and retrying cannot help);
+// GiveUp = nothing else holds a row, 503 at once; Wait = a request may finish and free rows (503 after the wait).
+enum class RowsVerdict { Wait, OwnTooBig, GiveUp };
+inline RowsVerdict rows_verdict(int64_t own_rows, int64_t tokens, int64_t rows, bool another) {
+  if (own_rows + tokens > rows) return RowsVerdict::OwnTooBig;
+  return another ? RowsVerdict::Wait : RowsVerdict::GiveUp;
+}
+// The HTTP status of an add() error: 400 for a request the server can never take, else 503 (retry later).
+inline int add_err_status(const std::string &err) {
+  return err.rfind("the image needs", 0) == 0 || err.rfind(kOwnRowsErr, 0) == 0 ? 400 : 503;
+}
+
 }  // namespace xenithium:model

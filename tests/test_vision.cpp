@@ -442,7 +442,7 @@ void store_cases(const std::string &model_dir) {
   m::VisionInput in;
   std::string err;
   CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, in, err), "%s", err.c_str());
-  const auto lease = store.add(std::move(in), err);
+  auto lease = store.add(std::move(in), err);
   CHECK(lease != nullptr, "store add: %s", err.c_str());
   if (!lease) return;
   const int n = lease->tokens;
@@ -470,6 +470,46 @@ void store_cases(const std::string &model_dir) {
   CHECK(nonzero > rows[0].size() / 2, "card 0 gathered the image's rows (%zu of %zu values nonzero)", nonzero, rows[0].size());
   for (size_t c = 1; c < fab.size(); ++c) CHECK(rows[c] == rows[0], "card %zu gathers the same image rows as card 0", c);
   std::printf("  store on %zu cards: %d image tokens gathered on every card\n", fab.size(), n);
+
+  // Row admission (issue #30): a request's OWN images past the rows are a client error at once; rows held by ANOTHER
+  // request keep the wait, then the 503.
+  lease.reset();
+  auto distinct = [&](int k) {
+    xenithium::util::Image x = im;
+    for (size_t i = 0; i < x.rgb.size(); ++i) x.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(k) * 13) % 251);
+    return x;
+  };
+  auto add_as = [&](int k, uint64_t owner, std::string &e) {
+    m::VisionInput vi;
+    const auto x = distinct(k);
+    if (!m::preprocess(vc, x, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, vi, e)) return std::shared_ptr<xenithium::arch::VisionStore::Lease>();
+    return store.add(std::move(vi), e, owner);
+  };
+  std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> own;
+  std::string e1;
+  int k = 0;
+  for (; k < 1000; ++k) {
+    auto l = add_as(k, 7, e1);
+    if (!l) break;
+    own.push_back(std::move(l));
+  }
+  CHECK(!own.empty() && k < 1000, "own images filled the rows after %zu", own.size());
+  CHECK(xenithium::model::add_err_status(e1) == 400 && e1.rfind(xenithium::model::kOwnRowsErr, 0) == 0, "own images past the rows: 400 error, got: %s", e1.c_str());
+  const size_t own_held = own.size();
+  own.clear();
+  std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> other;
+  std::string e2;
+  for (int j = 0; j < 1000; ++j) {
+    auto l = add_as(1000 + j, 8, e2);
+    if (!l) break;
+    other.push_back(std::move(l));
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string e3;
+  auto blocked = add_as(5000, 7, e3);
+  const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(!blocked && xenithium::model::add_err_status(e3) == 503 && waited > 5.0, "rows held by another request: wait then 503 (waited %.1f s, %s)", waited, e3.c_str());
+  std::printf("  row admission: own images -> 400 at once (%zu held); another request's rows -> 503 after %.1f s\n", own_held, waited);
 }
 
 }  // namespace

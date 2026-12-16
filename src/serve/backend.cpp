@@ -293,7 +293,7 @@ class VisionHook final : public server::MediaHook {
       model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
       auto lease = st_.add(std::move(in), err, owner);
       if (!lease) {
-        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+        status = model::add_err_status(err);
         return false;
       }
       Tokens tk;
@@ -313,7 +313,7 @@ class VisionHook final : public server::MediaHook {
     if (!model::preprocess(st_.config(), img, st_.max_pixels, in, err)) return false;
     auto lease = st_.add(std::move(in), err, owner);
     if (!lease) {
-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+      status = model::add_err_status(err);
       return false;
     }
     out.base = lease->base, out.count = lease->tokens;

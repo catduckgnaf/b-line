@@ -197,10 +197,36 @@ void mrope_cases(const std::string &dir) {
               images, static_cast<long long>(delta));
 }
 
+// Image-row admission: a request whose OWN images need more rows than exist is a 400 at once; rows held by OTHER
+// requests keep the wait (then 503); nothing else holding rows and no fit is the plain 503.
+void rows_cases() {
+  using xenithium::model::RowsVerdict;
+  using xenithium::model::rows_verdict;
+  constexpr int64_t kRows = 16384, kFull = 1024;  // XEN_VISION_IMAGES=16 full-size images
+  // the 17th full-size image of one request: its own 16 fill the pool, no other request
+  CHECK(rows_verdict(16 * kFull, kFull, kRows, false) == RowsVerdict::OwnTooBig, "17th own image: not a 400");
+  // ... and it stays a 400 even while another request holds rows (waiting on them cannot make room for it)
+  CHECK(rows_verdict(16 * kFull, kFull, kRows, true) == RowsVerdict::OwnTooBig, "17th own image with another holder: not a 400");
+  // 16th image of the request fits when nothing else is in the way
+  CHECK(rows_verdict(15 * kFull, kFull, kRows, false) == RowsVerdict::GiveUp, "16th own image, nobody else: not a plain 503");
+  // other requests hold rows: the existing wait
+  CHECK(rows_verdict(4 * kFull, kFull, kRows, true) == RowsVerdict::Wait, "rows held by another request: not a wait");
+  // smaller images use proportionally fewer rows: 32 half-size images fit in the 16 full-size budget
+  CHECK(rows_verdict(31 * (kFull / 2), kFull / 2, kRows, false) == RowsVerdict::GiveUp, "32 half-size images: refused");
+  CHECK(rows_verdict(32 * (kFull / 2), kFull / 2, kRows, false) == RowsVerdict::OwnTooBig, "33 half-size images: not a 400");
+  // status mapping
+  const std::string own = std::string(xenithium::model::kOwnRowsErr) + " (17408 rows needed, the server has 16384): raise XEN_VISION_IMAGES";
+  CHECK(xenithium::model::add_err_status(own) == 400, "own-rows error maps to %d", xenithium::model::add_err_status(own));
+  CHECK(xenithium::model::add_err_status("the image needs 9000 tokens, more than the server's image rows (512)") == 400, "single image too big stays 400");
+  CHECK(xenithium::model::add_err_status("the server's image rows are all held by running requests; retry later") == 503, "cross-request stays 503");
+  CHECK(own.find("XEN_VISION_IMAGES") != std::string::npos && own.find("retry") == std::string::npos, "own-rows message names the fix, not a retry");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   resize_cases();
+  rows_cases();
   const std::string data = XENITHIUM_SOURCE_DIR "/tests/data/vision";
   golden_cases(data, data, "pp.json");
   mrope_cases(data + "/mrope");

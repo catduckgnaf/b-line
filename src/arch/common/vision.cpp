@@ -333,17 +333,27 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
         if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
       if (victim == by_key_.end()) {  // no image is evictable: wait for a request to finish and free one
         // Do not wait on this request's own images: a row it holds is only freed when the request ends, and the
-        // request is blocked right here, so if every blocking row is held by the caller, waiting cannot free any of
-        // them. Wait only when another request holds a row (it may finish and free one). owner 0 = unknown, so the
-        // old rule (always wait) stands.
+        // request is blocked right here. If its own held rows plus this image need more than the server has, no
+        // wait and no retry can ever succeed (only more rows or fewer/smaller images): a client error, not a 503.
+        // Otherwise, if another request holds a row, wait for it (it may finish and free one). owner 0 = unknown,
+        // so the old rule (always wait) stands.
         if (owner != 0) {
+          int64_t own_rows = 0;
           bool another_holds = false;
-          for (const auto &kv : by_key_)
-            if (kv.second.refs > 0 && kv.second.holders.find(owner) == kv.second.holders.end()) {
+          for (const auto &kv : by_key_) {
+            if (kv.second.refs == 0) continue;
+            if (kv.second.holders.find(owner) != kv.second.holders.end())
+              own_rows += kv.second.tokens;
+            else
               another_holds = true;
-              break;
-            }
-          if (!another_holds) {
+          }
+          const auto v = model::rows_verdict(own_rows, tokens, rows_, another_holds);
+          if (v == model::RowsVerdict::OwnTooBig) {
+            err = std::string(model::kOwnRowsErr) + " (" + std::to_string(own_rows + tokens) + " rows needed, the server has " +
+                  std::to_string(rows_) + "): raise XEN_VISION_IMAGES / XEN_VISION_MAX_PIXELS or send fewer images";
+            return nullptr;
+          }
+          if (v == model::RowsVerdict::GiveUp) {
             err = "the server's image rows are all held by running requests; retry later";
             return nullptr;
           }
