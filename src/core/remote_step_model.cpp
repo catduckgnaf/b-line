@@ -16,6 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "xenithium/core/sampler.hpp"
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::core {
@@ -99,6 +100,7 @@ RemoteStepModel::RemoteStepModel(RemoteStepConfig cfg) : cfg_(std::move(cfg)) {
   prefill_chunk_ = static_cast<int>(int_field(v, "prefill_chunk"));
   if (const J::Value *sc = v.get("snap_capacity"); sc && sc->is_number()) snap_capacity_ = std::max(0, static_cast<int>(sc->num));  // c809: absent = an engine without a prefix cache
   if (const J::Value *sa = v.get("snap_align"); sa && sa->is_number() && sa->num >= 1) snap_align_ = static_cast<int>(sa->num);
+  if (const J::Value *pl = v.get("prompt_logprobs"); pl && pl->is_bool()) prompt_logprobs_ = pl->b;  // c836: absent = an engine without prompt logprobs
   if (slots_ < 1 || capacity_ < 2 || vocab_ < 2 || max_rows_ < 1 || max_rows_ > slots_ || prefill_chunk_ < 1)
     throw std::runtime_error("ds41 step bridge: /v1/sm/info out of range: " + body);
 }
@@ -210,6 +212,67 @@ void RemoteStepModel::logits(int rows, std::vector<float> &out) {
   if (b.size() != want) throw std::runtime_error("ds41 step bridge: logits returned " + std::to_string(b.size()) + " bytes, want " + std::to_string(want));
   out.resize(static_cast<size_t>(rows) * static_cast<size_t>(vocab_));
   std::memcpy(out.data(), b.data(), want);
+}
+
+bool RemoteStepModel::prefill_row_logprobs(int slot, const int32_t *tokens, int n, int32_t next, const int32_t *targets, int top_n, TokenLogprob *out) {
+  (void)next;  // no drafter on this bridge
+  if (!prompt_logprobs_) return false;  // old engine: the batch engine keeps its prompt_logprobs() false and the server answers 400
+  if (slot < 0 || slot >= slots_) throw std::invalid_argument("ds41 step bridge: prefill_row_logprobs: slot outside 0 .. slots - 1");
+  if (n < 1 || n > prefill_chunk_) throw std::invalid_argument("ds41 step bridge: prefill_row_logprobs takes 1 .. prefill_chunk tokens (n " + std::to_string(n) + ", chunk " + std::to_string(prefill_chunk_) + ")");
+  if (top_n < 1 || top_n > 64) throw std::invalid_argument("ds41 step bridge: prefill_row_logprobs: top_n outside 1 .. 64");
+  pf_pick_ = -1;
+  std::string body = "{\"slot\":" + std::to_string(slot) + ",\"ids\":" + ids_json(tokens, static_cast<size_t>(n)) + ",\"targets\":[";
+  for (int i = 0; i < n; ++i) {
+    if (i) body += ',';
+    body += std::to_string(targets ? targets[i] : -1);
+  }
+  body += "],\"top_n\":" + std::to_string(top_n) + "}";
+  const std::string ans = post("/v1/sm/prefill_lp", body);
+  J::Value v;
+  if (!J::parse(ans, v) || !v.is_object()) throw std::runtime_error("ds41 step bridge: prefill_lp answer is not JSON");
+  const J::Value *ra = v.get_array("rows");
+  if (!ra || ra->arr.size() != static_cast<size_t>(n)) throw std::runtime_error("ds41 step bridge: prefill_lp answer has not one row per prompt token");
+  for (int r = 0; r < n; ++r) {
+    const J::Value &o = ra->arr[static_cast<size_t>(r)];
+    if (!o.is_object()) throw std::runtime_error("ds41 step bridge: prefill_lp row " + std::to_string(r) + " is not an object");
+    TokenLogprob &lp = out[r];
+    lp.top.clear();
+    if (const J::Value *ta = o.get_array("top")) {
+      for (const J::Value &p : ta->arr) {
+        if (!p.is_array() || p.arr.size() != 2 || !p.arr[0].is_number() || !p.arr[1].is_number())
+          throw std::runtime_error("ds41 step bridge: prefill_lp row " + std::to_string(r) + ": top entry is not [id, logprob]");
+        lp.top.emplace_back(static_cast<int32_t>(p.arr[0].num), static_cast<float>(p.arr[1].num));
+      }
+    }
+    const J::Value *lv = o.get("lp");
+    const J::Value *rv = o.get("rank");
+    lp.logprob = lv && lv->is_number() ? static_cast<float>(lv->num) : 0.0f;
+    lp.rank = rv && rv->is_number() ? static_cast<int32_t>(rv->num) : 0;
+  }
+  const J::Value *p = v.get("pick");
+  if (!p || !p->is_number()) throw std::runtime_error("ds41 step bridge: prefill_lp answer has no pick");
+  pf_pick_ = static_cast<int32_t>(p->num);
+  return true;
+}
+
+void RemoteStepModel::prefill_logprobs(int32_t token, int top_n, TokenLogprob &out) {
+  if (!prompt_logprobs_) throw std::logic_error("ds41 step bridge: prefill_logprobs on an engine without prompt logprobs");
+  std::string ct;
+  const std::string b = post("/v1/sm/prefill_logits", "{}", &ct);  // the last row of the last prefill / prefill_lp call
+  if (b.size() != static_cast<size_t>(vocab_) * 4) throw std::runtime_error("ds41 step bridge: prefill_logprobs returned " + std::to_string(b.size()) + " bytes");
+  Sampler::raw_logprobs(reinterpret_cast<const float *>(b.data()), vocab_, token, top_n, out);
+}
+
+void RemoteStepModel::row_logprobs(int rows, const int32_t *targets, int top_n, TokenLogprob *out) {
+  if (!prompt_logprobs_) throw std::logic_error("ds41 step bridge: row_logprobs on an engine without prompt logprobs");
+  if (rows < 1 || rows > static_cast<int>(picks_.size())) throw std::logic_error("ds41 step bridge: row_logprobs for more rows than the last step");
+  std::string ct;
+  const std::string b = post("/v1/sm/logits", "{\"rows\":" + std::to_string(rows) + "}", &ct);  // the step's rows, already kept by the engine
+  const size_t want = static_cast<size_t>(rows) * static_cast<size_t>(vocab_) * 4;
+  if (b.size() != want) throw std::runtime_error("ds41 step bridge: row_logprobs: logits returned " + std::to_string(b.size()) + " bytes, want " + std::to_string(want));
+  const float *lg = reinterpret_cast<const float *>(b.data());
+  for (int r = 0; r < rows; ++r)
+    if (targets[r] >= 0) Sampler::raw_logprobs(lg + static_cast<size_t>(r) * static_cast<size_t>(vocab_), vocab_, targets[r], top_n, out[r]);
 }
 
 }  // namespace xenithium::core

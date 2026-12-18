@@ -1,8 +1,8 @@
 // c764: a core::StepModel whose sequences live in another process (the DeepSeek-V4.1 TP4 engine, tools/ds41_serve/iq), so B-Line's own
 // scheduler (core::BatchEngine: slots, admission, prompt chunks between decode steps, sampling, stop rules, streaming) drives that
 // engine the way it drives the Qwen model: one decode row per active slot every step, all rows in ONE engine step (Forward::run_multi_tp4).
-// Every call is one loopback HTTP request (protocol: tools/ds41_serve/ds41_step_proto.hpp, /v1/sm/*). Plain decode only (no drafter,
-// no prompt logprobs, no snapshots / prefix cache: the defaults of StepModel). A transport or engine error throws std::runtime_error
+// Every call is one loopback HTTP request (protocol: tools/ds41_serve/ds41_step_proto.hpp, /v1/sm/*). Plain decode (no drafter on this bridge);
+// prompt logprobs (c836) when the engine advertises them on /v1/sm/info, and prefix-cache snapshots (c809) when it has them. A transport or engine error throws std::runtime_error
 // (the batch engine fails the request); the engine refuses bad arguments with a message.
 // Copyright 2026 nxtlvltech. Unofficial DeepSeek-V4.1 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
@@ -38,6 +38,13 @@ class RemoteStepModel final : public StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  // c836: prompt logprobs, when the engine advertised them in /v1/sm/info. The engine computes the top-k logprobs on its side
+  // (/v1/sm/prefill_lp); decode rows' logprobs are computed here from the logits the step already kept (/v1/sm/logits).
+  bool prompt_logprobs() const override { return prompt_logprobs_; }
+  bool device_logprobs() const override { return prompt_logprobs_; }
+  bool prefill_row_logprobs(int slot, const int32_t *tokens, int n, int32_t next, const int32_t *targets, int top_n, TokenLogprob *out) override;
+  void prefill_logprobs(int32_t token, int top_n, TokenLogprob &out) override;
+  void row_logprobs(int rows, const int32_t *targets, int top_n, TokenLogprob *out) override;
   // c809 prefix cache: snapshots live in the engine process (small sequence state + position; pool rows are append-only), B-Line's BatchEngine does the matching.
   int snap_capacity() const override { return snap_capacity_; }
   int snap_save(int slot) override;
@@ -58,6 +65,7 @@ class RemoteStepModel final : public StepModel {
   RemoteStepConfig cfg_;
   int slots_ = 0, max_rows_ = 0, prefill_chunk_ = 0, snap_capacity_ = 0, snap_align_ = 64;
   int64_t capacity_ = 0, vocab_ = 0;
+  bool prompt_logprobs_ = false;  // c836: from /v1/sm/info ("prompt_logprobs")
   int32_t pf_pick_ = -1;
   std::vector<int32_t> picks_;
   int64_t calls_ = 0, steps_ = 0, step_rows_ = 0;

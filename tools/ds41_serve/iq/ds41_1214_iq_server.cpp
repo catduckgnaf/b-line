@@ -3198,6 +3198,7 @@ int main(int argc, char **argv) {
         std::function<int64_t(int)> pos_fn;
         std::function<void(int)> begin_fn;
         std::function<void(int, const int32_t *, int, std::vector<float> &)> prefill_fn;
+        std::function<void(int, const int32_t *, int, const int32_t *, int, std::vector<c764::LpRow> &, int32_t &, std::vector<float> &, int &)> lp_fn;
         std::function<void(const std::vector<int> &, const std::vector<int32_t> &, std::vector<float> &)> step_fn;
         int snap_cap = 0;  // c809
         std::function<int(int)> snap_save_fn;
@@ -3217,6 +3218,11 @@ int main(int argc, char **argv) {
         int64_t position(int slot) const override { return pos_fn(slot); }
         void begin(int slot) override { begin_fn(slot); }
         void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) override { prefill_fn(slot, ids, n, last); }
+        bool prompt_logprobs() const override { return true; }  // c836
+        void prefill_lp(int slot, const int32_t *ids, int n, const int32_t *targets, int top_n, std::vector<c764::LpRow> &rows, int32_t &pick,
+                        std::vector<float> &last, int &nonfinite) override {
+          lp_fn(slot, ids, n, targets, top_n, rows, pick, last, nonfinite);
+        }
         void step(const std::vector<int> &sl, const std::vector<int32_t> &ids, std::vector<float> &out) override { step_fn(sl, ids, out); }
       };
       std::vector<std::unique_ptr<E::HashState>> sm_hs(static_cast<size_t>(cfg_cli.slots));
@@ -3246,6 +3252,53 @@ int main(int argc, char **argv) {
         c749_mask = 0;
         hs->push_tokens(ids, n);
         last = tp4_call(ids, n, *hs, nullptr, false, false, 0, nullptr, slot);
+        if (tp4_ex) tp4_ex->check_peer();
+      };
+      // c836: prompt logprobs for the step bridge. One call reads n prompt rows in chunks of kMaxVerify (16) rows, the most the
+      // Forward logits scratch holds (max(o.head_rows, kMaxVerify)); each chunk asks the head for every row's logits (head_rows = nk)
+      // and the top-k logprobs are computed here over the whole vocab with c673::row_logprobs. The last row of the last chunk is
+      // kept as the call's last logits (/v1/sm/prefill_logits) and its greedy pick is returned.
+      sm_engine.lp_fn = [&](int slot, const int32_t *ids, int n, const int32_t *targets, int top_n, std::vector<c764::LpRow> &rows, int32_t &pick,
+                            std::vector<float> &last, int &nonfinite) {
+        E::HashState *hs = sm_hs.at(static_cast<size_t>(slot)).get();
+        if (!hs) throw std::runtime_error("step bridge: prefill_lp on slot " + std::to_string(slot) + " before begin");
+        if (slot == 0) pfx.ok = false;  // c809
+        c749_mask = 0;
+        const int V = mcfg.vocab;
+        const int chunk = static_cast<int>(ld::SeqState::kMaxVerify);
+        rows.clear();
+        rows.reserve(static_cast<size_t>(n));
+        last.clear();
+        nonfinite = 0;
+        pick = 0;
+        for (int off = 0; off < n; off += chunk) {
+          const int nk = std::min(chunk, n - off);
+          hs->push_tokens(ids + off, nk);
+          std::vector<float> lg = tp4_call(ids + off, nk, *hs, nullptr, false, false, nk, nullptr, slot);
+          if (lg.size() != static_cast<size_t>(nk) * static_cast<size_t>(V))
+            throw std::runtime_error("step bridge: prefill_lp: tp4_call returned " + std::to_string(lg.size()) + " logits, not " + std::to_string(nk) + " x " +
+                                     std::to_string(V));
+          for (int r = 0; r < nk; ++r) {
+            const int32_t tg = targets ? targets[off + r] : -1;
+            const c673::RowLp rl = c673::row_logprobs(lg.data() + static_cast<size_t>(r) * static_cast<size_t>(V), static_cast<size_t>(V), top_n, tg);
+            c764::LpRow row;
+            row.target = tg;
+            row.logprob = rl.target_logprob;
+            row.rank = rl.target_rank;
+            row.top.reserve(rl.top.size());
+            for (const auto &e : rl.top) row.top.emplace_back(e.id, e.logprob);
+            rows.push_back(std::move(row));
+            nonfinite += rl.nonfinite;
+          }
+          if (off + nk == n) {  // the last row of the whole call: kept for /v1/sm/prefill_logits and the greedy pick
+            const float *row = lg.data() + static_cast<size_t>(nk - 1) * static_cast<size_t>(V);
+            last.assign(row, row + V);
+          }
+        }
+        if (!last.empty()) {
+          int nf = 0;
+          pick = c764::greedy_pick(last.data(), last.size(), nf);
+        }
         if (tp4_ex) tp4_ex->check_peer();
       };
       sm_engine.step_fn = [&](const std::vector<int> &sl, const std::vector<int32_t> &ids, std::vector<float> &out) {
@@ -3411,6 +3464,7 @@ int main(int argc, char **argv) {
             h.set("mtp_k", J::Value::integer(mtp_k));
             h.set("mtp_enabled", J::Value::boolean(mtp_enabled));
             h.set("constraints", J::Value::boolean(wire_cs != nullptr));  // c762: B-Line sends constrained requests only when true
+            h.set("prompt_logprobs", J::Value::boolean(true));  // c836: the step bridge can return prompt_logprobs (top-k logprobs of every prompt row)
             J::Value st_arr = J::Value::array();
             for (const auto &s : S) {
               J::Value o = J::Value::object();

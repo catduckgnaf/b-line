@@ -9,6 +9,12 @@
 //   POST /v1/sm/begin   {"slot":s}                -> {"ok":true}                      a fresh sequence on the slot (position 0)
 //   POST /v1/sm/prefill {"slot":s,"ids":[...]}    -> {"ok":true,"pick":t,"nonfinite":k}  n = 1..P prompt tokens after what the slot holds;
 //                                                    the pick is the greedy id of the LAST row; its logits are kept for prefill_logits
+//   c836 prompt logprobs (only when "prompt_logprobs":true in /v1/sm/info; the engine needs it to be able to compute them):
+//   POST /v1/sm/prefill_lp {"slot":s,"ids":[...],"targets":[...],"top_n":k}
+//                                                 -> {"ok":true,"pick":t,"nonfinite":k,"rows":[{"t":target,"lp":logprob,"rank":r,"top":[[id,logprob],...]},...]}
+//                                                    n prompt tokens, like prefill; rows[j] is the next-token distribution after ids[0..j] (top-k logprobs,
+//                                                    normalised over the whole vocab; targets[j] = the token to score or -1); the pick is the greedy id of the
+//                                                    LAST row and its logits are kept for /v1/sm/prefill_logits
 //   POST /v1/sm/step    {"slots":[...],"ids":[...]} -> {"ok":true,"picks":[...],"nonfinite":[...]}  one decode row per slot (R = slots),
 //                                                    rows in the request's order; the logits [R][V] are kept for /v1/sm/logits
 //   POST /v1/sm/prefill_logits                    -> application/octet-stream, V float32 (the last prefill's last row)
@@ -34,6 +40,14 @@
 
 namespace c764 {
 
+// c836: one row of a /v1/sm/prefill_lp answer.
+struct LpRow {
+  int32_t target = -1;
+  float logprob = 0.0f;
+  int32_t rank = 0;
+  std::vector<std::pair<int32_t, float>> top;  // token id and logprob, descending
+};
+
 struct StepEngine {
   virtual ~StepEngine() = default;
   virtual int slots() const = 0;
@@ -47,6 +61,15 @@ struct StepEngine {
   virtual void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) = 0;
   // one decode row per slot (token ids[r] on slots[r]); logits [R][vocab] -> out
   virtual void step(const std::vector<int> &slots, const std::vector<int32_t> &ids, std::vector<float> &out) = 0;
+  // c836 prompt logprobs (default: not available; /v1/sm/info then reports "prompt_logprobs":false and /v1/sm/prefill_lp answers 400).
+  virtual bool prompt_logprobs() const { return false; }
+  // n prompt tokens like prefill; rows[j] = top-k logprobs of the distribution after ids[0..j] (targets[j] >= 0: its logprob/rank too);
+  // pick = the greedy id of the last row; last = the last row's full logits (kept for /v1/sm/prefill_logits); nonfinite = skipped non-finite logits
+  virtual void prefill_lp(int slot, const int32_t *ids, int n, const int32_t *targets, int top_n, std::vector<LpRow> &rows, int32_t &pick,
+                          std::vector<float> &last, int &nonfinite) {
+    (void)slot, (void)ids, (void)n, (void)targets, (void)top_n, (void)rows, (void)pick, (void)last, (void)nonfinite;
+    throw std::runtime_error("prefill_lp: this engine has no prompt logprobs");
+  }
   // c809 prefix cache (defaults: none)
   virtual int snap_capacity() const { return 0; }
   virtual int snap_align() const { return 64; }
@@ -99,6 +122,7 @@ class StepServer {
         v.set("prefill_chunk", J::Value::integer(e_.prefill_chunk()));
         v.set("snap_capacity", J::Value::integer(e_.snap_capacity()));  // c809
         v.set("snap_align", J::Value::integer(e_.snap_align()));
+        v.set("prompt_logprobs", J::Value::boolean(e_.prompt_logprobs()));  // c836
         out = J::dump(v);
         return true;
       }
@@ -126,6 +150,65 @@ class StepServer {
         v.set("ok", J::Value::boolean(true));
         v.set("pick", J::Value::integer(t));
         v.set("nonfinite", J::Value::integer(nf));
+        out = J::dump(v);
+        return true;
+      }
+      if (path == "/v1/sm/prefill_lp") {  // c836
+        if (!e_.prompt_logprobs()) return fail(400, "prefill_lp: this engine has no prompt logprobs", status, out);
+        int s = 0;
+        if (!slot_of(in, "slot", s)) return fail(400, "prefill_lp: slot outside 0 .. slots - 1", status, out);
+        std::vector<int32_t> ids;
+        if (!ids_of(in, "ids", ids) || ids.empty() || static_cast<int>(ids.size()) > e_.prefill_chunk())
+          return fail(400, "prefill_lp: ids must be 1 .. prefill_chunk token ids inside the vocab", status, out);
+        if (e_.position(s) + static_cast<int64_t>(ids.size()) > e_.capacity()) return fail(400, "prefill_lp: the slot's capacity would be passed", status, out);
+        std::vector<int32_t> targets(ids.size(), -1);
+        if (const auto *ta = in.get_array("targets")) {
+          if (ta->arr.size() != ids.size()) return fail(400, "prefill_lp: targets must be one per prompt token (-1 = none)", status, out);
+          for (size_t i = 0; i < ids.size(); ++i) {
+            const auto &x = ta->arr[i];
+            if (!x.is_number()) return fail(400, "prefill_lp: targets must be integers (-1 = none)", status, out);
+            const double d = x.num;
+            if (d != std::floor(d) || d < -1 || d >= static_cast<double>(e_.vocab())) return fail(400, "prefill_lp: target outside -1 .. vocab - 1", status, out);
+            targets[i] = static_cast<int32_t>(d);
+          }
+        }
+        int top_n = 5;
+        if (const J::Value *tv = in.get("top_n")) {
+          if (!tv->is_number()) return fail(400, "prefill_lp: top_n must be an integer in 1 .. 64", status, out);
+          const double d = tv->num;
+          if (d != std::floor(d) || d < 1 || d > 64) return fail(400, "prefill_lp: top_n must be an integer in 1 .. 64", status, out);
+          top_n = static_cast<int>(d);
+        }
+        clear();
+        std::vector<LpRow> rows;
+        int32_t pick = 0;
+        std::vector<float> last;
+        int nf = 0;
+        e_.prefill_lp(s, ids.data(), static_cast<int>(ids.size()), targets.data(), top_n, rows, pick, last, nf);
+        if (rows.size() != ids.size()) throw std::runtime_error("prefill_lp: the engine returned " + std::to_string(rows.size()) + " rows, not one per prompt token");
+        if (static_cast<int64_t>(last.size()) != e_.vocab()) throw std::runtime_error("prefill_lp: the engine returned " + std::to_string(last.size()) + " last-row logits, not vocab");
+        pf_ = std::move(last);  // prefill_logits serves the last row of this call
+        J::Value v = J::Value::object();
+        v.set("ok", J::Value::boolean(true));
+        v.set("pick", J::Value::integer(pick));
+        v.set("nonfinite", J::Value::integer(nf));
+        J::Value ra = J::Value::array();
+        for (const LpRow &r : rows) {
+          J::Value o = J::Value::object();
+          o.set("t", J::Value::integer(r.target));
+          o.set("lp", J::Value::real(r.logprob));
+          o.set("rank", J::Value::integer(r.rank));
+          J::Value ta = J::Value::array();
+          for (const auto &[id, lp] : r.top) {
+            J::Value p = J::Value::array();
+            p.push(J::Value::integer(id));
+            p.push(J::Value::real(lp));
+            ta.push(std::move(p));
+          }
+          o.set("top", std::move(ta));
+          ra.push(std::move(o));
+        }
+        v.set("rows", std::move(ra));
         out = J::dump(v);
         return true;
       }

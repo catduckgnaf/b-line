@@ -5,8 +5,13 @@
 //   protocol: info fields; prefill / step picks = the greedy rule (first index of the largest finite value) on the engine's rows;
 //     prefill_logits / logits bytes = the engine's rows; refusals (unknown slot, step before a prompt, too many ids, a slot twice,
 //     a full slot) answer 400 with a message and the client throws it; an engine exception answers 500;
+//   prompt logprobs (c836): the toy engine advertises prompt_logprobs; /v1/sm/prefill_lp returns every prompt row's top-k
+//     logprobs and the target's logprob / rank, equal to Sampler::raw_logprobs (the server's own host path); prefill_pick and
+//     prefill_logits still read the last row; decode row_logprobs equal Sampler::raw_logprobs too;
 //   scheduler: 7 requests through 4 slots at once (greedy and seeded sampling, prompts longer than one chunk) give exactly the
 //     tokens each gives alone, the greedy ones equal the toy's own greedy continuation, and the engine saw steps of more than one row.
+//   prompt logprobs through the batch engine: one greedy request with prompt_logprobs=5 and logprobs=5 gets every prompt
+//     row's logprobs and the generated tokens' logprobs equal to the same toy rows, and the same tokens as without them.
 // No GPU, no checkpoint; loopback only.
 // Copyright 2026 nxtlvltech. Unofficial DeepSeek-V4.1 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <arpa/inet.h>
@@ -32,6 +37,7 @@
 #include "../tools/ds41_serve/ds41_step_proto.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/remote_step_model.hpp"
+#include "xenithium/core/sampler.hpp"
 
 namespace core = xenithium::core;
 
@@ -98,9 +104,37 @@ class ToyEngine final : public c764::StepEngine {
     rows_ += static_cast<int64_t>(sl.size());
     if (static_cast<int>(sl.size()) > max_step_rows_) max_step_rows_ = static_cast<int>(sl.size());
   }
+  // c836: prompt logprobs: every row's top-k logprobs from the same toy rows; the last row stays for prefill_logits and the pick.
+  bool prompt_logprobs() const override { return true; }
+  void prefill_lp(int s, const int32_t *ids, int n, const int32_t *targets, int top_n, std::vector<c764::LpRow> &rows, int32_t &pick, std::vector<float> &last,
+                  int &nonfinite) override {
+    if (!begun_.at(static_cast<size_t>(s))) throw std::runtime_error("toy: prefill_lp before begin");
+    auto &h = hist_.at(static_cast<size_t>(s));
+    rows.assign(static_cast<size_t>(n), c764::LpRow{});
+    nonfinite = 0;
+    std::vector<float> row(kVocab);
+    for (int r = 0; r < n; ++r) {
+      h.push_back(ids[r]);
+      toy_row(h, row.data());
+      const int32_t tg = targets ? targets[r] : -1;
+      const c673::RowLp rl = c673::row_logprobs(row.data(), static_cast<size_t>(kVocab), top_n, tg);
+      c764::LpRow &o = rows[static_cast<size_t>(r)];
+      o.target = tg;
+      o.logprob = rl.target_logprob;
+      o.rank = rl.target_rank;
+      for (const auto &e : rl.top) o.top.emplace_back(e.id, e.logprob);
+      nonfinite += rl.nonfinite;
+      if (r + 1 == n) {
+        last = row;
+        int nf = 0;
+        pick = c764::greedy_pick(row.data(), row.size(), nf);
+      }
+    }
+    ++lp_prefills_;
+  }
   std::vector<std::vector<int32_t>> hist_;
   std::vector<bool> begun_;
-  int64_t prefills_ = 0, steps_ = 0, rows_ = 0;
+  int64_t prefills_ = 0, lp_prefills_ = 0, steps_ = 0, rows_ = 0;
   int max_step_rows_ = 0;
 };
 
@@ -222,6 +256,8 @@ class Listener {
 
 struct Got {
   std::vector<int32_t> toks;
+  std::vector<core::TokenLogprob> prompt_lps;  // c836: the prompt logprobs (first event)
+  std::vector<core::TokenLogprob> lps;         // c836: generated tokens' logprobs, in token order
   core::Finish fin = core::Finish::none;
   std::string error;
 };
@@ -234,6 +270,8 @@ struct Collect final : core::EventSink {
     for (size_t i = 0; i < n; ++i) {
       Got &g = by[e[i].id];
       g.toks.insert(g.toks.end(), e[i].tokens, e[i].tokens + e[i].n);
+      if (!e[i].prompt_logprobs.empty()) g.prompt_lps = e[i].prompt_logprobs;
+      g.lps.insert(g.lps.end(), e[i].logprobs.begin(), e[i].logprobs.end());
       if (e[i].finish != core::Finish::none) g.fin = e[i].finish, g.error = e[i].error;
     }
     cv.notify_all();
@@ -317,6 +355,65 @@ void test_protocol() {
   expect(m.prefill_pick() == c764::greedy_pick(mine.data(), kVocab, nf), "prefill pick = greedy of the engine's last row");
   m.prefill_logits(row);
   expect(std::memcmp(row.data(), mine.data(), kVocab * 4) == 0, "prefill_logits: the engine's row, byte for byte");
+  // c836 prompt logprobs: every row's top-k logprobs must equal the server's own host path (Sampler::raw_logprobs) on the same toy rows.
+  expect(m.prompt_logprobs() && m.device_logprobs(), "info: prompt_logprobs and device_logprobs from the engine");
+  {
+    auto top_eq = [](const std::vector<std::pair<int32_t, float>> &a, const std::vector<std::pair<int32_t, float>> &b) {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].first != b[i].first || std::fabs(a[i].second - b[i].second) > 1e-6f) return false;
+      return true;
+    };
+    const auto lp_prompt = prompt_of(10, 3);
+    m.begin(0);
+    std::vector<int32_t> tg(lp_prompt.size(), -1);
+    for (size_t r = 0; r + 1 < lp_prompt.size(); ++r) tg[r] = lp_prompt[r + 1];
+    std::vector<core::TokenLogprob> got(lp_prompt.size());
+    expect(m.prefill_row_logprobs(0, lp_prompt.data(), static_cast<int>(lp_prompt.size()), -1, tg.data(), 5, got.data()),
+           "prefill_row_logprobs: every prompt row comes back from the engine");
+    bool lpok = true, topok = true;
+    std::vector<int32_t> h;
+    std::vector<float> erow(kVocab);
+    for (size_t r = 0; r < lp_prompt.size(); ++r) {
+      h.push_back(lp_prompt[r]);
+      toy_row(h, erow.data());
+      int nf2 = 0;
+      const int32_t target = tg[r] >= 0 ? tg[r] : c764::greedy_pick(erow.data(), kVocab, nf2);
+      core::TokenLogprob want;
+      core::Sampler::raw_logprobs(erow.data(), kVocab, target, 5, want);
+      if (tg[r] >= 0 && (std::fabs(got[r].logprob - want.logprob) > 1e-6f || got[r].rank != want.rank)) lpok = false;
+      if (!top_eq(got[r].top, want.top)) topok = false;
+    }
+    expect(lpok, "prefill_lp: target logprob and rank equal Sampler::raw_logprobs");
+    expect(topok, "prefill_lp: top-k ids and logprobs equal Sampler::raw_logprobs");
+    std::vector<float> erow_last(kVocab);
+    toy_row(lp_prompt, erow_last.data());
+    int nf3 = 0;
+    const int32_t lastpick = c764::greedy_pick(erow_last.data(), kVocab, nf3);
+    expect(m.prefill_pick() == lastpick, "prefill_lp: pick = greedy of the last row");
+    m.prefill_logits(row);
+    expect(std::memcmp(row.data(), erow_last.data(), kVocab * 4) == 0, "prefill_lp: prefill_logits serves the last row");
+    core::TokenLogprob lpl, want_last;
+    m.prefill_logprobs(lastpick, 5, lpl);
+    core::Sampler::raw_logprobs(erow_last.data(), kVocab, lastpick, 5, want_last);
+    expect(std::fabs(lpl.logprob - want_last.logprob) <= 1e-6f && lpl.rank == want_last.rank && top_eq(lpl.top, want_last.top),
+           "prefill_logprobs: top-k of the last row for the pick equals Sampler::raw_logprobs");
+    const int32_t feed0 = 11;
+    m.step({0}, &feed0);
+    int32_t pk0 = -1;
+    m.picks(1, &pk0);
+    std::vector<int32_t> h2 = lp_prompt;
+    h2.push_back(feed0);
+    std::vector<float> erow2(kVocab);
+    toy_row(h2, erow2.data());
+    std::vector<core::TokenLogprob> dlp(1);
+    m.row_logprobs(1, &pk0, 5, dlp.data());
+    core::TokenLogprob want2;
+    core::Sampler::raw_logprobs(erow2.data(), kVocab, pk0, 5, want2);
+    expect(pk0 == c764::greedy_pick(erow2.data(), kVocab, nf3) && std::fabs(dlp[0].logprob - want2.logprob) <= 1e-6f && dlp[0].rank == want2.rank &&
+               top_eq(dlp[0].top, want2.top),
+           "row_logprobs: a decode row's top-k logprobs equal Sampler::raw_logprobs");
+  }
   m.begin(3);
   const auto p3 = prompt_of(5, 9);
   m.prefill(3, p3.data(), 5, -1);
@@ -466,12 +563,70 @@ void test_prefix() {
   expect(turn2_rows < static_cast<int64_t>(p2.size()) - 64, "turn 2 prefilled " + std::to_string(turn2_rows) + " of " + std::to_string(p2.size()) + " prompt tokens");
 }
 
+// c836: a greedy request with prompt_logprobs + logprobs through the BatchEngine: every prompt row and every generated token's
+// logprobs equal Sampler::raw_logprobs on the toy rows, and the tokens equal the same request without logprobs.
+void test_prompt_logprobs() {
+  auto keep = std::make_unique<ToyEngine>();
+  ToyEngine &toy = *keep;
+  c764::StepServer sv(toy);
+  Listener ls(sv);
+  core::RemoteStepConfig rc;
+  rc.port = ls.port();
+  core::RemoteStepModel m(rc);
+  core::BatchEngine e(m, cfg());
+  Collect sink;
+  e.start(&sink);
+  const auto prompt = prompt_of(35, 2);
+  core::SamplingParams p;
+  p.max_tokens = 6;
+  p.temperature = 0.0f;
+  p.logprobs = 5;
+  p.prompt_logprobs = 5;
+  e.submit(1, prompt, p);
+  const bool done = sink.wait_all({1});
+  e.stop();
+  expect(done, "prompt_logprobs: the request finished");
+  const Got &g = sink.by[1];
+  const auto greedy = toy_greedy(prompt, 6);
+  expect(g.toks == greedy, "prompt_logprobs: tokens equal the toy's greedy continuation");
+  auto top_eq = [](const std::vector<std::pair<int32_t, float>> &a, const std::vector<std::pair<int32_t, float>> &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+      if (a[i].first != b[i].first || std::fabs(a[i].second - b[i].second) > 1e-6f) return false;
+    return true;
+  };
+  bool ok = g.prompt_lps.size() == prompt.size() && g.lps.size() == 6;
+  if (ok) {
+    std::vector<float> erow(kVocab);
+    for (size_t i = 1; i < prompt.size() && ok; ++i) {  // prompt_lps[i] = the distribution after prompt[0..i-1] predicting prompt[i]
+      std::vector<int32_t> h(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(i));
+      toy_row(h, erow.data());
+      core::TokenLogprob want;
+      core::Sampler::raw_logprobs(erow.data(), kVocab, prompt[i], 5, want);
+      const core::TokenLogprob &got = g.prompt_lps[i];
+      if (std::fabs(got.logprob - want.logprob) > 1e-6f || got.rank != want.rank || !top_eq(got.top, want.top)) ok = false;
+    }
+    std::vector<int32_t> h = prompt;
+    for (size_t j = 0; j < g.toks.size() && ok; ++j) {  // lps[j] = the distribution after prompt + toks[0..j-1] predicting toks[j]
+      toy_row(h, erow.data());
+      core::TokenLogprob want;
+      core::Sampler::raw_logprobs(erow.data(), kVocab, g.toks[j], 5, want);
+      const core::TokenLogprob &got = g.lps[j];
+      if (std::fabs(got.logprob - want.logprob) > 1e-6f || got.rank != want.rank || !top_eq(got.top, want.top)) ok = false;
+      h.push_back(g.toks[j]);
+    }
+  }
+  expect(ok, "prompt_logprobs: every prompt row and generated token's logprobs equal Sampler::raw_logprobs on the toy rows");
+  expect(toy.lp_prefills_ >= 1, "prompt_logprobs: the engine's prefill_lp ran for the prompt (" + std::to_string(toy.lp_prefills_) + " call(s))");
+}
+
 }  // namespace
 
 int main() {
   test_protocol();
   test_scheduler();
   test_prefix();
+  test_prompt_logprobs();
   std::printf("ds41 step bridge gate: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;
 }

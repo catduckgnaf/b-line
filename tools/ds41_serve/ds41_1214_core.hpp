@@ -135,6 +135,84 @@ inline SampleResult sample_next_token(const std::vector<float> &logits, double t
   return res;
 }
 
+// c836: one row's top-k logprobs (normalised over the whole finite vocabulary) for the step bridge's prompt_logprobs path.
+// Same rules as the server's Sampler::raw_logprobs: logprob = logit - log-sum-exp over the full vocab, rank = 1 + the finite
+// tokens with a larger logit, top sorted descending (ties: lower id first). The log-sum-exp is the same 16-lane float sum
+// into a double that Sampler::raw_logprob_stats uses.
+struct LpEntry {
+  int32_t id = -1;
+  float logprob = 0.0f;
+};
+struct RowLp {
+  std::vector<LpEntry> top;  // at most top_n, descending
+  float target_logprob = 0.0f;
+  int32_t target_rank = 0;  // target >= 0 only
+  int nonfinite = 0;        // non-finite logits skipped
+};
+inline RowLp row_logprobs(const float *logits, size_t V, int top_n, int32_t target) {
+  RowLp out;
+  if (V == 0) return out;
+  struct Best {
+    int32_t id;
+    float logit;
+  };
+  const int k = static_cast<int>(std::min<size_t>(static_cast<size_t>(std::max(1, std::min(top_n, 256))), V));
+  auto better = [](const Best &a, const Best &b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
+  std::vector<Best> best;
+  best.reserve(static_cast<size_t>(k));
+  float max_v = -INFINITY;
+  for (size_t i = 0; i < V; ++i) {
+    const float v = logits[i];
+    if (!std::isfinite(v)) {
+      ++out.nonfinite;
+      continue;
+    }
+    if (v > max_v) max_v = v;
+    const Best cand{static_cast<int32_t>(i), v};
+    if (static_cast<int>(best.size()) < k) {
+      best.push_back(cand);
+      size_t p = best.size() - 1;
+      while (p > 0 && better(best[p], best[p - 1])) std::swap(best[p], best[p - 1]), --p;
+    } else if (better(cand, best.back())) {
+      best.back() = cand;
+      size_t p = best.size() - 1;
+      while (p > 0 && better(best[p], best[p - 1])) std::swap(best[p], best[p - 1]), --p;
+    }
+  }
+  if (!std::isfinite(max_v)) return out;  // no finite logit in the row
+  double z = 0.0;
+  constexpr size_t kBlock = 4096;
+  for (size_t b = 0; b < V; b += kBlock) {
+    const size_t e = std::min(V, b + kBlock);
+    float s[16] = {};
+    size_t i = b;
+    for (; i + 16 <= e; i += 16)
+      for (int j = 0; j < 16; ++j) {
+        const float x = logits[i + static_cast<size_t>(j)];
+        if (std::isfinite(x)) s[j] += std::exp(x - max_v);
+      }
+    for (; i < e; ++i) {
+      const float x = logits[i];
+      if (std::isfinite(x)) s[0] += std::exp(x - max_v);
+    }
+    for (float v : s) z += static_cast<double>(v);
+  }
+  const double lse = static_cast<double>(max_v) + std::log(z);
+  out.top.reserve(best.size());
+  for (const Best &b : best) out.top.push_back({b.id, static_cast<float>(static_cast<double>(b.logit) - lse)});
+  if (target >= 0 && static_cast<size_t>(target) < V && std::isfinite(logits[static_cast<size_t>(target)])) {
+    const float xt = logits[static_cast<size_t>(target)];
+    int64_t above = 0;
+    for (size_t i = 0; i < V; ++i) {
+      const float v = logits[i];
+      if (std::isfinite(v) && v > xt) ++above;
+    }
+    out.target_rank = static_cast<int32_t>(above + 1);
+    out.target_logprob = static_cast<float>(static_cast<double>(xt) - lse);
+  }
+  return out;
+}
+
 // Speculative-decoding accept result (see spec_accept): accepted = number of draft tokens the target
 // model confirmed; tokens = emitted tokens, size accepted+1 (includes the bonus token when all drafts
 // were right); nonfinite = sum of the sample results' nonfinite counts over the emitted tokens.

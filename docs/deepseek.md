@@ -113,7 +113,22 @@ On a box with more cards, the launcher picks 4 that share a root complex. If no 
   the grammar's source (`core::ConstraintSpec::wire`); the engine compiles it against its own `tokenizer.json` (`--tokenizer DIR`, default the `--model`
   folder; the vocabulary fingerprint must equal the server's) and masks the full logits before every pick. A constrained request decodes without the drafter
   and without the on-card pick (the mask needs the full row). An engine that reports no `"constraints":true` on `/health` gets no constrained request: the
-  server answers 400 and says why. No logprobs for this model: the engine returns token ids only; the server answers 400 and says so.
+  server answers 400 and says why.
+* **Logprobs**: on the step-bridge path (the release preset, `XEN_DS41_ENGINE_STEP=1`), `/v1/completions` takes `prompt_logprobs` (0..20) and `logprobs`
+  (0..20), and `/v1/chat/completions` takes `logprobs` and `top_logprobs` (0..20). The reply is the vLLM / OpenAI shape the owner-bar harness reads:
+  `choices[0].prompt_logprobs` is one entry per prompt token (`null` for the first; entry `i` is the distribution after prompt tokens `0..i-1`
+  predicting prompt token `i`: the prompt token itself with its `logprob` and `rank` even when it is outside the top k, plus the top k; entries are
+  keyed by token id and `decoded_token` is `token_id:N` when `return_tokens_as_token_ids` is true), and `choices[0].logprobs` carries every generated
+  token (`tokens`, `token_logprobs`, `top_logprobs`, with `token_id:N` names and the chosen token listed in its `top_logprobs` when
+  `return_tokens_as_token_ids` is true). `prompt_logprobs` is not available with `stream: true` (the server answers 400). The engine process reports
+  `"prompt_logprobs":true` on `/health` and `/v1/sm/info`; an older engine without it gets the 400 "prompt logprobs ... are not supported by this
+  engine yet".
+* **What `prompt_logprobs` costs**: one teacher-forced read of the prompt, in 16-row engine calls that ask the head for every row's logits (the prompt
+  read a request needs anyway, with the head's rows instead of only the last one); the top-k logprobs are normalised over the whole vocabulary on the
+  engine host, O(prompt tokens x vocab) there, and the server returns one entry per prompt token. Such a request does not continue a prefix-cache
+  snapshot (every prompt row's logits are needed). It is meant for the KL checks' prompts (a few hundred tokens each; the harness's 200-prompt KL run
+  reads about 60K tokens in total): a 1M-token prompt would spend minutes in that host logprob pass, so it is not a long-context feature. `logprobs`
+  alone (generated tokens) is cheap: it reads the rows the decode step already produced.
 * Streaming: every drafted round is streamed as it is accepted, and the server passes it on; first text in about 0.4-0.5 s for a short prompt (checked on cards, 16 Dec).
 * Replies end by themselves: thinking-on replies close `</think>` and finish with `stop` (5 of 5 checked on cards, 16 Dec).
 

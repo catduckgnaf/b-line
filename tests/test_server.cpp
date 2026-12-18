@@ -848,7 +848,13 @@ class FakeModel final : public core::StepModel {
       lg.assign(static_cast<size_t>(rows) * static_cast<size_t>(vocab_), 0.0f);
       for (int j = 0; j < rows; ++j) {
         h.push_back(t[r0 + j]);
-        lg[static_cast<size_t>(j) * static_cast<size_t>(vocab_) + static_cast<size_t>(pick_of(h))] = 8.0f;
+        if (distinct) {  // c838: the same all-distinct row row_of gives the many-row head path
+          std::vector<float> row;
+          row_of(pick_of(h), row);
+          std::copy(row.begin(), row.end(), lg.begin() + static_cast<std::ptrdiff_t>(j) * vocab_);
+        } else {
+          lg[static_cast<size_t>(j) * static_cast<size_t>(vocab_) + static_cast<size_t>(pick_of(h))] = 8.0f;
+        }
       }
       h.resize(h.size() - static_cast<size_t>(rows));
       h.insert(h.end(), t + r0, t + r0 + rows);
@@ -969,6 +975,9 @@ class FakeModel final : public core::StepModel {
   // Logprobs on the model's side, from the same logits rows as the host path: the rows
   // the "head" holds (the last step / verify, or the prefill_each group in its callback).
   bool dev_lp = false;
+  // c838: rows whose tokens all have distinct logits (the pick highest), so a token's rank is well defined; the
+  // prompt-logprobs tests read every value and rank back out. Off: the one-hot-8 rows the other batch-engine tests use.
+  bool distinct = false;
   int logits_calls = 0, lp_calls = 0, each_calls = 0;
   bool device_logprobs() const override { return dev_lp; }
   void row_logprobs(int rows, const int32_t *t, int top, core::TokenLogprob *out) override {
@@ -1330,6 +1339,11 @@ class FakeModel final : public core::StepModel {
   std::vector<int32_t> held_;  // the picks of the rows the "head" holds (row_logprobs)
   void row_of(int32_t p, std::vector<float> &row) const {
     row.assign(static_cast<size_t>(vocab_), 0.0f);
+    if (distinct) {
+      for (int i = 0; i < vocab_; ++i) row[static_cast<size_t>(i)] = -0.01f * static_cast<float>(i);
+      row[static_cast<size_t>(p)] = 8.0f;
+      return;
+    }
     if (rich) {
       for (int i = 0; i < vocab_; ++i) {
         uint64_t x = (static_cast<uint64_t>(p) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(i) * 0xC2B2AE3D27D4EB4Full);
@@ -7499,6 +7513,144 @@ void test_snap_evict_under_load() {
              std::to_string(completed) + ")");
 }
 
+// c838: the /v1/completions request the owner-bar harness (tools/ds_bars/common.py completion_logprobs) sends: a token-id
+// prompt, prompt_logprobs k and logprobs k, max_tokens 1, temperature 0, return_tokens_as_token_ids. The reply must be the
+// vLLM shape: prompt_logprobs has one entry per prompt token (entry 0 null; entry i = the distribution after prompt[0..i-1]
+// predicting prompt[i]: the token itself with its rank even when it is outside the top k, plus the top k ranked), and the
+// logprobs block carries the greedy next token with token_id:N names and its top k. Every value and rank must be the row
+// the batch engine scored (Sampler::raw_logprobs on the model's rows), on the host rows and on the many-row head.
+void test_completion_logprobs(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const int V = 4096;
+  auto want_lp = [&](FakeModel &fm, const std::vector<int32_t> &h, int32_t target, int k) {
+    std::vector<float> row(static_cast<size_t>(V), 0.0f);
+    for (int i = 0; i < V; ++i) row[static_cast<size_t>(i)] = -0.01f * static_cast<float>(i);
+    row[static_cast<size_t>(fm.pick_after(h))] = 8.0f;
+    core::TokenLogprob lp;
+    core::Sampler::raw_logprobs(row.data(), V, target, k, lp);
+    return lp;
+  };
+  auto id_of = [](const std::string &key, int32_t &out) {
+    const std::string d = key.rfind("token_id:", 0) == 0 ? key.substr(9) : key;
+    if (d.empty()) return false;
+    for (char c : d) if (c < '0' || c > '9') return false;
+    out = std::atoi(d.c_str());
+    return true;
+  };
+  auto by_lp = [](const std::vector<std::pair<int32_t, float>> &v) {
+    std::vector<std::pair<int32_t, float>> o = v;
+    std::sort(o.begin(), o.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    return o;
+  };
+  auto same_top = [&](const std::vector<std::pair<int32_t, float>> &a, const std::vector<std::pair<int32_t, float>> &b) {
+    const auto x = by_lp(a), y = by_lp(b);
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i)
+      if (x[i].first != y[i].first || std::fabs(x[i].second - y[i].second) > 1e-6f) return false;
+    return true;
+  };
+  const std::vector<int32_t> prompt = prompt_of(29, 37);  // 37 tokens: three prefill chunks (16 + 16 + 5)
+  for (const int head : {0, 1}) {  // 0 = the host prefill_rows path; 1 = prefill_row_logprobs (the many-row head)
+    FakeModel fm(1, 4096, 16, V);
+    fm.distinct = true;
+    if (head) fm.dev_lp = true, fm.rows_lp = true;
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    core::BatchEngine be(fm, bc);
+    Running r;
+    start_server(r, be, tok, chat.get(), 0, {0});
+    const std::string tag = head ? " (many-row head)" : " (host rows)";
+    for (const int k : {5, 1}) {
+      std::string body = "{\"model\":\"fake\",\"prompt\":[";
+      for (size_t i = 0; i < prompt.size(); ++i) {
+        if (i) body += ',';
+        body += std::to_string(prompt[i]);
+      }
+      body += "],\"max_tokens\":1,\"temperature\":0,\"prompt_logprobs\":" + std::to_string(k) + ",\"logprobs\":" + std::to_string(k) +
+              ",\"return_tokens_as_token_ids\":true}";
+      int st = 0;
+      const auto v = post(r.base + "/v1/completions", body, &st);
+      const json::Value *choices = v.get_array("choices");
+      bool ok = st == 200 && choices && choices->arr.size() == 1;
+      if (!ok) std::printf("  completion logprobs%s k=%d: HTTP %d: %s\n", tag.c_str(), k, st, json::dump(v).substr(0, 300).c_str());
+      const json::Value *plp = ok ? choices->arr[0].get_array("prompt_logprobs") : nullptr;
+      ok = ok && plp && plp->arr.size() == prompt.size() && plp->arr[0].is_null();
+      int checked = 0, outside = 0;
+      for (size_t i = 1; ok && i < prompt.size(); ++i) {
+        std::vector<int32_t> h(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(i));
+        const auto want = want_lp(fm, h, prompt[i], k);
+        const json::Value &ent = plp->arr[i];
+        if (!ent.is_object()) { ok = false; break; }
+        std::vector<std::pair<int32_t, float>> top;
+        bool have_target = false;
+        float tlp = 0.0f;
+        int trank = 0;
+        for (const auto &kv : ent.obj) {
+          int32_t id = -1;
+          const json::Value *lpv = kv.second.get("logprob");
+          const json::Value *rv = kv.second.get("rank");
+          const json::Value *dv = kv.second.get("decoded_token");
+          if (!id_of(kv.first, id) || !lpv || !lpv->is_number() || !rv || !rv->is_number()) { ok = false; break; }
+          const float lp = static_cast<float>(lpv->num);
+          const int rank = static_cast<int>(rv->num);
+          if (id == prompt[i]) have_target = true, tlp = lp, trank = rank;
+          if (rank <= k) top.emplace_back(id, lp);
+          if (!dv || !dv->is_string() || dv->str != "token_id:" + std::to_string(id)) ok = false;  // return_tokens_as_token_ids
+        }
+        if (!have_target || std::fabs(tlp - want.logprob) > 1e-6f || trank != want.rank || !same_top(top, want.top)) {
+          ok = false;
+          break;
+        }
+        if (want.rank > k) ++outside;
+        ++checked;
+      }
+      // the last row: the greedy next token and its top k, from the logprobs block
+      const int32_t gtok = fm.pick_after(prompt);
+      const auto gwant = want_lp(fm, prompt, gtok, k);
+      const json::Value *lp = ok ? choices->arr[0].get_object("logprobs") : nullptr;
+      const json::Value *toks = lp ? lp->get_array("tokens") : nullptr;
+      const json::Value *tlps = lp ? lp->get_array("token_logprobs") : nullptr;
+      const json::Value *tops = lp ? lp->get_array("top_logprobs") : nullptr;
+      bool gok = ok && toks && tlps && tops && toks->arr.size() == 1 && tlps->arr.size() == 1 && tops->arr.size() == 1 &&
+                 toks->arr[0].is_string() && toks->arr[0].str == "token_id:" + std::to_string(gtok) && tlps->arr[0].is_number() &&
+                 std::fabs(static_cast<float>(tlps->arr[0].num) - gwant.logprob) <= 1e-6f && tops->arr[0].is_object();
+      std::vector<std::pair<int32_t, float>> gtop;
+      if (gok)
+        for (const auto &kv : tops->arr[0].obj) {
+          int32_t id = -1;
+          if (!id_of(kv.first, id) || !kv.second.is_number()) { gok = false; break; }
+          gtop.emplace_back(id, static_cast<float>(kv.second.num));
+        }
+      gok = gok && same_top(gtop, gwant.top);
+      expect(ok && gok && checked == static_cast<int>(prompt.size()) - 1,
+             "server: /v1/completions prompt_logprobs + logprobs are the vLLM shape and the batch engine's rows" + tag + " (k " +
+                 std::to_string(k) + ", " + std::to_string(checked) + "/" + std::to_string(prompt.size() - 1) + " prompt rows, " +
+                 std::to_string(outside) + " targets outside the top " + std::to_string(k) + ")");
+      expect(ok && outside > 0, "server: prompt_logprobs lists the prompt token even when it is outside the top " + std::to_string(k) + tag +
+                                     " (" + std::to_string(outside) + " rows)");
+    }
+    {  // stream + prompt_logprobs is refused, as documented (the harness never streams)
+      std::string body = "{\"model\":\"fake\",\"prompt\":[";
+      for (size_t i = 0; i < prompt.size(); ++i) {
+        if (i) body += ',';
+        body += std::to_string(prompt[i]);
+      }
+      body += "],\"max_tokens\":1,\"stream\":true,\"prompt_logprobs\":5}";
+      int st = 0;
+      post(r.base + "/v1/completions", body, &st);
+      expect(st == 400, "server: prompt_logprobs with stream:true gets 400" + tag + " (" + std::to_string(st) + ")");
+    }
+    r.srv->stop();
+    r.th.join();
+    be.stop();
+  }
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -7518,6 +7670,7 @@ int main() {
   test_prefix_cache();
   test_prefix_policy();
   test_snap_evict_under_load();
+  test_completion_logprobs(dir);
   test_prefill_fit();
   test_spill_engine();
   test_warm_up();
